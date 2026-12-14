@@ -34,23 +34,27 @@ using =define-hash-table= / =define-hash-set=, they will be inlined.
 (define-hash-table str-table (lambda (s) (sxhash (the string s))) equal)
 
 (defvar *h* (make-str-table))             ; &key size load-factor kv-size
-(str-table-put "foo" 42 *h*)              ; => 42        insert/update, returns the value
-(str-table-get "foo" *h*)                 ; => 42, T     (values value present-p)
-(str-table-get "bar" *h* :none)           ; => :none, NIL   default on miss
+(str-table-put "foo" 42 *h*)              ; => 42        ; insert/update, returns the value
+(setf (str-table-get "foo" *h*) 42)       ; => 42        ; equivalent to above
+(str-table-get "foo" *h*)                 ; => 42, T     ; (values value present-p)
+(str-table-get "bar" *h* :none)           ; => :none, NIL   ; default on miss
 (str-table-count *h*)                     ; => 1
 (map-str-table (lambda (k v) (print (list k v))) *h*)  ; iterates in insertion order
 (str-table-rem "foo" *h*)                 ; => T
 
-(declare (inline fxhash))
+(declaim (inline fxhash))
 (defun fxhash (x)
   (declare (type fixnum x))
   (logand (* x 2654435769) most-positive-fixnum))
 
-(declaim (inline fixnum-set-get fixnum-set-put)) ; These can be inlined when used
+(declaim (inline fixnum-set-get fixnum-set-put
+                 (setf fixnum-set-get)))   ; These can be inlined when used
 (define-hash-set fixnum-set fxhash eq)     ; FXHASH is inlined
 
 (defvar *s* (make-fixnum-set))
-(fixnum-set-put 7 *s*)                     ; => 7        ;returns the stored key
+(fixnum-set-put 7 *s*)                     ; => 7        ; returns the stored key
+(setf (fixnum-set-get 7 *s*) 7)            ; => 7
+(setf (fixnum-set-get 7 *s*) 8)            ; error, bad idea!
 (fixnum-set-get 7 *s*)                     ; => 7, T
 (fixnum-set-get 9 *s*)                     ; => NIL, NIL
 (map-fixnum-set #'print *s*)
@@ -84,6 +88,12 @@ There isn't one single fastest hash table, so the library provides a number of k
 - pass =:optimize (speed (safety 0))= to become maybe faster or/and heap-corrupted
 - =:probe-bits= defaults to =*probe-bits*=, which is a reasonable guess
   (32-bit if possible, or shorter if =fixnum= is short).
+- For =define-hash-set=, part of the interface allows you to store a different key
+  from the key used for lookup. By default, =define-hash-set= tests if both keys
+  are the same under =test-fn= before inserting. You can pass =:check-sameness nil=
+  to =define-hash-set= to disable this, but then if you pass inconsistent keys the
+  data structure will be silently corrupted (such as =(setf (fixnum-set-get 7 *s*) 8)=).
+  - Currently, this affects =(setf NAME-get)= and =NAME-ensure=.
 - The constructor =make-*= defined by the =define-hash-table= or =define-hash-set=
   macro takes option:
   - =:size= initial size
@@ -96,10 +106,8 @@ currently serves my use case (hash-consing) well, but I'm happy to help with
 yours.
 
 * Advanced functionality
-Macro =(NAME-ensure KEY TABLE &optional DEFAULT)= is like =ALEXANDRIA:ENSURE-GETHASH= but it also has performance benefit (it only probes once, instead of twice if you use =NAME-get= and =NAME-put= separately).
+Macro =(NAME-ensure KEY TABLE &optional DEFAULT)= is like =ALEXANDRIA:ENSURE-GETHASH= but it also has performance benefit (it only probes once, instead of twice if you use =NAME-get= and =NAME-put= separately). =DEFAULT= defaults to =NIL= for tables and =KEY= for sets.
 #+begin_src lisp
 (str-table-ensure "bar" *h* 0)            ; => 0, NIL    on miss, store default
 (str-table-ensure "bar" *h* (error "no")) ; => 0, T      on hit, default not evaluated
 #+end_src
-
-For sets, =(NAME-ensure KEY SET &optional DEFAULT)= adds =DEFAULT= to =SET= if and only if =KEY= does not exist in =SET=. User should guarantee =DEFAULT= and =KEY= are equal under =test-fn=, otherwise all hell breaks loose. =DEFAULT= defaults to =KEY= for sets.

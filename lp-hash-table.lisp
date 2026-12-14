@@ -16,15 +16,18 @@
 
 (deftype function-designator () `(or symbol (cons (eql lambda))))
 
-(defun %generate (name hash-fn test-fn valuep store-hash optimize probe-bits)
+(defun %generate (name hash-fn test-fn valuep store-hash optimize probe-bits
+                  check-sameness)
   (check-type name symbol)
   (check-type hash-fn function-designator)
   (check-type test-fn function-designator)
+  (assert (not (and valuep check-sameness)))
   (let ((u32 `(unsigned-byte ,probe-bits))
         (u33 `(unsigned-byte ,(1+ probe-bits)))
         (%make   (symbolicate '#:%make- name))
         (make    (symbolicate '#:make- name))
         (get*    (symbolicate name '#:-get))
+        (%put    (symbolicate '#:% name '#:-put))
         (put*    (symbolicate name '#:-put))
         (ensure  (symbolicate name '#:-ensure))
         (insert  (symbolicate '#:% name '#:-insert-at))
@@ -66,7 +69,7 @@
                `((hashes (make-array 0 :element-type ',u32)
                          :type (simple-array ,u32 (*)))))))
 
-       (declaim (inline ,mapf ,pfind ,insert))
+       (declaim (inline ,mapf ,pfind ,insert ,%put))
        (macrolet ((eref (p s) `(aref ,p (the fixnum (1+ (the fixnum (ash ,s 1)))))) ; probe entry-index+1
                   (href (p s) `(aref ,p (the fixnum (ash ,s 1)))) ; probe hash32
                   (ksize (n) ,(if valuep '`(the fixnum (ash ,n 1)) 'n)) ; kv size for N entries
@@ -193,9 +196,9 @@ belongs.  H32 = 32-bit key hash.  Shared by GET/PUT/REM."
                    (values default nil)
                    (values ,(if valuep '(vref ks i) '(kref ks i)) t)))))
 
-         (defun ,insert (key ,@(when valuep '(value)) table slot h32)
-           "Append absent KEY at the empty SLOT returned by %PROBE, return the stored
-value (key for sets)."
+         (defun ,insert (key value table slot h32)
+           "Append absent KEY at the empty SLOT returned by %PROBE. For sets, KEY is used
+for lookup and VALUE is actually inserted."
            (declare (optimize ,@optimize) (type ,name table) (type ,u32 slot h32))
            (when (cond ((>= (,icount table) (,ilimit table)) (,grow table) t)
                        ((>= (ksize (,hwm table)) (length (,kv table))) (,compact table) t)) ; KV full
@@ -203,24 +206,34 @@ value (key for sets)."
            (let ((pr (,probe table)) (ks (,kv table)) (n (,hwm table)))
              (declare (type (simple-array ,u32 (*)) pr) (type simple-vector ks)
                       (type ,u32 n))
-             (setf (kref ks n) key
+             (setf (kref ks n) ,(if valuep 'key 'value)
                    ,@(when valuep '((vref ks n) value))
                    ,@(when store-hash `((aref (,hashvec table) n) h32))
                    (href pr slot) h32
                    (eref pr slot) (the ,u32 (1+ n)))
              (incf (,hwm table)) (incf (,icount table))
-             ,(if valuep 'value 'key)))
+             value))
 
-         (defun ,put* (key ,@(when valuep '(value)) table)
+         (defun ,%put (key value table)
            (declare (optimize ,@optimize) (type ,name table))
            (let ((ks (,kv table)) (h32 (hashof key)))
              (declare (type simple-vector ks) (type ,u32 h32))
              (multiple-value-bind (slot i) (,pfind (,probe table) ks (,imask table) h32 key)
                (declare (type ,u32 slot) (type fixnum i))
-               (cond ((>= i 0)     ; present: update / return existing
-                      ,@(when valuep '((setf (vref ks i) value)))
-                      ,(if valuep 'value '(kref ks i)))
-                     (t (,insert key ,@(when valuep '(value)) table slot h32))))))
+               (cond ((>= i 0)          ; present: update / return existing
+                      ,(if valuep
+                           '(setf (vref ks i) value)
+                           '(setf (kref ks i) value)))
+                     (t (,insert key value table slot h32))))))
+
+         (defun ,put* (key ,@(when valuep '(value)) table)
+           (,%put key ,(if valuep 'value 'key) table))
+
+         (defun (setf ,get*) (new-val key table &optional default)
+           (declare (ignore default))
+           ,@(when check-sameness
+               `((assert (,test-fn key new-val))))
+           (,%put key new-val table))
 
          (defmacro ,ensure (key table &optional (default nil defaultp))
            (with-gensyms (k tb ks h32 slot i)
@@ -231,7 +244,16 @@ value (key for sets)."
                   (declare (type ,',u32 ,slot) (type fixnum ,i))
                   (if (minusp ,i)
                       (values (,',insert
-                               ,@(if ,valuep (list k default) (list (if defaultp default k)))
+                               ,k
+                               ,,(cond (valuep 'default)
+                                       (check-sameness
+                                        `(if defaultp
+                                             (let ((d (gensym "DEFAULT")))
+                                               `(let ((,d ,default))
+                                                  (assert (,',test-fn ,k ,d))
+                                                  ,d))
+                                             k))
+                                       (t '(if defaultp default k)))
                                ,tb ,slot ,h32)
                               nil)
                       (values (svref ,ks ,(if ,valuep `(1+ (ash ,i 1)) i)) t))))))
@@ -285,25 +307,30 @@ value (key for sets)."
 
 Generates MAKE-NAME, NAME-P, NAME-GET/PUT/REM/CLEAR/ENSURE, MAP-NAME (preserves
 insertion order) and macro NAME-ENSURE. Also generate
-%NAME-GROW/COMPACT/PROBE/INSERT-AT, use if you know what you are doing.
+%NAME-GROW/COMPACT/PROBE/PUT/INSERT-AT, use if you know what you are doing.
 
-HASH-FN and TEST-FN are unevaluated function designators. :STORE-HASH T keeps a
-parallel (unsigned-byte 32) hash array so COMPACT reuses stored hashes instead
-of recomputing HASH-FN, use it for an expensive HASH-FN with delete-heavy
-workload. :OPTIMIZE specifies optimization declaration."
-  (%generate name hash-fn test-fn t store-hash optimize probe-bits))
+HASH-FN and TEST-FN are unevaluated function designators. If STORE-HASH is true,
+keeps a parallel (unsigned-byte 32) hash array so COMPACT reuses stored hashes
+instead of recomputing HASH-FN, use it for an expensive HASH-FN with
+delete-heavy workload. :OPTIMIZE specifies optimization declaration."
+  (%generate name hash-fn test-fn t store-hash optimize probe-bits nil))
 
 (defmacro define-hash-set
     (name hash-fn test-fn
-     &key store-hash (optimize '(speed)) (probe-bits *probe-bits*))
+     &key store-hash (optimize '(speed)) (probe-bits *probe-bits*)
+       (check-sameness t))
   "Define a hash set type NAME.
 
 Generates MAKE-NAME, NAME-P, NAME-GET/PUT/REM/CLEAR/ENSURE, MAP-NAME (preserves
 insertion order) and macro NAME-ENSURE. Also generate
-%NAME-GROW/COMPACT/PROBE/INSERT-AT, use if you know what you are doing.
+%NAME-GROW/COMPACT/PROBE/PUT/INSERT-AT, use if you know what you are doing.
 
-HASH-FN and TEST-FN are unevaluated function designators. :STORE-HASH T keeps a
-parallel (unsigned-byte 32) hash array so COMPACT reuses stored hashes instead
-of recomputing HASH-FN, use it for an expensive HASH-FN with delete-heavy
-workload. :OPTIMIZE specifies optimization declaration."
-  (%generate name hash-fn test-fn nil store-hash optimize probe-bits))
+HASH-FN and TEST-FN are unevaluated function designators. If STORE-HASH is true,
+keep a parallel (unsigned-byte 32) hash array so COMPACT reuses stored hashes
+instead of recomputing HASH-FN, use it for an expensive HASH-FN with
+delete-heavy workload. OPTIMIZE specifies optimization declaration.
+
+If CHECK-SAMENESS is true, for (SETF NAME-GET) and NAME-ENSURE, check if
+provided value is the same as key under TESET-FN before inserting; otherwise
+providing a value different from key silently corrupts the data structure."
+  (%generate name hash-fn test-fn nil store-hash optimize probe-bits check-sameness))

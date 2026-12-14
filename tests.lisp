@@ -26,8 +26,8 @@
     (multiple-value-bind (v p) (fixnum-set-get 5 s)
       (is (eql 5 v)) (is-true p))
     (is (= 1 (fixnum-set-count s)))
-    (is (eql 5 (fixnum-set-put 5 s)) "intern returns existing")
-    (is (= 1 (fixnum-set-count s)) "intern does not grow count")
+    (is (eql 5 (fixnum-set-put 5 s)) "put of present key returns the new key")
+    (is (= 1 (fixnum-set-count s)) "put of present key does not grow count")
     (is-true (fixnum-set-rem 5 s))
     (is (null (nth-value 1 (fixnum-set-get 5 s))))
     (is (= 0 (fixnum-set-count s)))
@@ -81,7 +81,77 @@
       (is (eq k1 v)) (is-true p))
     (multiple-value-bind (v p) (str-set-ensure "j" s)
       (is (equal "j" v) "DEFAULT defaults to KEY") (is-false p))
-    (is (= 2 (str-set-count s)))))
+    (is (= 2 (str-set-count s)))
+    (signals error (str-set-ensure "x" s "y") "miss with DEFAULT not equal to KEY")
+    (is (null (nth-value 1 (str-set-get "x" s))) "failed sameness check inserts nothing")
+    (is (= 2 (str-set-count s)))
+    (multiple-value-bind (v p) (str-set-ensure "k" s (error "not evaluated"))
+      (is (eq k1 v) "hit does not evaluate DEFAULT") (is-true p))))
+
+(test setf-get-table
+  (let ((h (make-str-table)))
+    (is (eql 1 (setf (str-table-get "a" h) 1)) "SETF returns the value")
+    (is (eql 1 (str-table-get "a" h)) "SETF on miss inserts")
+    (is (eql 2 (setf (str-table-get (copy-seq "a") h) 2)))
+    (is (eql 2 (str-table-get "a" h)) "SETF on hit updates")
+    (is (= 1 (str-table-count h)))
+    (is (eql 1 (incf (str-table-get "n" h 0))) "INCF with DEFAULT on miss")
+    (is (eql 2 (incf (str-table-get "n" h 0))) "INCF on hit ignores DEFAULT")
+    (is (= 2 (str-table-count h)))
+    (let ((order '()))
+      (setf (str-table-get (progn (push 1 order) "o") (progn (push 2 order) h))
+            (progn (push 3 order) 0))
+      (is (equal '(1 2 3) (reverse order)) "subforms evaluated once, left to right"))))
+
+(test setf-get-set
+  (let* ((s (make-str-set)) (k1 (copy-seq "k")) (k2 (copy-seq "k")))
+    (is (eq k1 (setf (str-set-get "k" s) k1)) "SETF returns the value")
+    (is (eq k1 (str-set-get "k" s)) "SETF on miss stores VALUE as the key")
+    (is (eq k2 (setf (str-set-get "k" s) k2)))
+    (is (eq k2 (str-set-get "k" s)) "SETF on hit replaces the stored key")
+    (is (= 1 (str-set-count s)))
+    (signals error (setf (str-set-get "k" s) "y") "hit with VALUE not equal to KEY")
+    (is (eq k2 (str-set-get "k" s)) "failed sameness check keeps the stored key")
+    (signals error (setf (str-set-get "x" s) "y") "miss with VALUE not equal to KEY")
+    (is (null (nth-value 1 (str-set-get "x" s))) "failed sameness check inserts nothing")
+    (is (null (nth-value 1 (str-set-get "y" s))))
+    (is (= 1 (str-set-count s)))))
+
+(test put-set-replaces-key
+  (let* ((s (make-str-set)) (k1 (copy-seq "k")) (k2 (copy-seq "k")))
+    (is (eq k1 (str-set-put k1 s)))
+    (is (eq k2 (str-set-put k2 s)) "put of present key returns the new key")
+    (is (eq k2 (str-set-get "k" s)) "put of present key replaces the stored key")
+    (is (= 1 (str-set-count s)))))
+
+;; :CHECK-SAMENESS NIL drops the assertions; equal keys must still work.
+(define-hash-set str-set-unchecked (lambda (s) (sxhash (the string s))) equal
+  :check-sameness nil)
+
+(test check-sameness-disabled
+  (let* ((s (make-str-set-unchecked)) (k1 (copy-seq "k")) (k2 (copy-seq "k")))
+    (multiple-value-bind (v p) (str-set-unchecked-ensure "k" s k1)
+      (is (eq k1 v)) (is-false p))
+    (is (eq k2 (setf (str-set-unchecked-get "k" s) k2)))
+    (is (eq k2 (str-set-unchecked-get "k" s)))
+    (is (= 1 (str-set-unchecked-count s))))
+  ;; Inconsistent keys corrupt the set, so only check that nothing is signalled.
+  (finishes (str-set-unchecked-ensure "x" (make-str-set-unchecked) "y"))
+  (finishes (setf (str-set-unchecked-get "x" (make-str-set-unchecked)) "y")))
+
+;; Set ENSURE on a miss must still work right after it triggers GROW/COMPACT.
+(test ensure-set-churn
+  (let ((s (make-fixnum-set)))
+    (dotimes (i 50000) (fixnum-set-ensure i s))                  ; -> grow
+    (dotimes (i 25000) (fixnum-set-rem i s))
+    (loop for i from 50000 below 90000 do (fixnum-set-ensure i s i)) ; -> compact
+    (is (= 65000 (fixnum-set-count s)))
+    (is (loop for i from 25000 below 90000
+              always (nth-value 1 (fixnum-set-get i s))))
+    (is (loop for i below 25000
+              never (nth-value 1 (fixnum-set-get i s))))
+    (is (loop for i from 25000 below 90000
+              always (nth-value 1 (fixnum-set-ensure i s))))))
 
 (test intern-distinct-but-equal-keys
   (let ((h (make-str-table)))
