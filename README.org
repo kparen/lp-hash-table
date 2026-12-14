@@ -96,7 +96,7 @@ currently serves my use case (hash-consing) well, but I'm happy to help with
 yours.
 
 * Advanced functionality
-Macro =(NAME-ensure KEY TABLE &optional DEFAULT)= is like =ALEXANDRIA:ENSURE-GETHASH= but it also has performance benefit (it only probes once, instead of twice if you use =NAME-get= and =NAME-put= separately.
+Macro =(NAME-ensure KEY TABLE &optional DEFAULT)= is like =ALEXANDRIA:ENSURE-GETHASH= but it also has performance benefit (it only probes once, instead of twice if you use =NAME-get= and =NAME-put= separately).
 #+begin_src lisp
 (str-table-ensure "bar" *h* 0)            ; => 0, NIL    on miss, store default
 (str-table-ensure "bar" *h* (error "no")) ; => 0, T      on hit, default not evaluated
